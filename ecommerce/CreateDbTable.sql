@@ -76,6 +76,8 @@ CREATE TABLE review (
     review_text     VARCHAR(2000),
     last_updated    TIMESTAMP NOT NULL DEFAULT NOW()
 );  
+-- One review per product: two simultaneous requests could both pass check 6 in create_review.
+ALTER TABLE review ADD CONSTRAINT uq_review_member_product UNIQUE (member_id, product_id);
 
 CREATE TABLE comment (
     id                  SERIAL PRIMARY KEY,
@@ -90,6 +92,7 @@ CREATE TABLE comment (
 -- Stored Procedures
 -- ============================================
 
+-- REVIEWS
 CREATE OR REPLACE FUNCTION create_review(
     p_member_id   INTEGER,
     p_product_id  INTEGER,
@@ -117,7 +120,7 @@ BEGIN
         RAISE EXCEPTION 'Rating is NULL or is not between 1-5.';
     END IF;
 
-    -- 4. review text length check (matches your VARCHAR limit)
+    -- 4. review text length check
     IF p_review_text IS NOT NULL AND LENGTH(p_review_text) > 2000 THEN
         RAISE EXCEPTION 'Review length is too long (Up to 2000 characters).';
     END IF;
@@ -144,6 +147,50 @@ BEGIN
 
     INSERT INTO review (member_id, product_id, rating, review_text)
     VALUES (p_member_id, p_product_id, p_rating, p_review_text)
+    RETURNING id INTO v_review_id;
+
+    RETURN v_review_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION update_review(
+    p_review_id   INTEGER,
+    p_member_id   INTEGER,
+    p_rating      INTEGER,
+    p_review_text VARCHAR
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_review_id INTEGER;
+BEGIN
+    -- 1. Review must exist
+    IF NOT EXISTS (SELECT 1 FROM review WHERE id = p_review_id) THEN
+        RAISE EXCEPTION 'Review does not exist.';
+    END IF;
+
+    -- 2. Belongs to member
+    IF NOT EXISTS (SELECT 1 FROM review WHERE id = p_review_id AND member_id = p_member_id) THEN
+        RAISE EXCEPTION 'Review does not belong to the member.';
+    END IF;
+
+    -- 3. rating must not be NULL and must be between 1 and 5
+    IF p_rating IS NULL OR p_rating < 1 OR p_rating > 5 THEN
+        RAISE EXCEPTION 'Rating is NULL or is not between 1-5.';
+    END IF;
+
+    -- 4. review text length check
+    IF p_review_text IS NOT NULL AND LENGTH(p_review_text) > 2000 THEN
+        RAISE EXCEPTION 'Review length is too long (Up to 2000 characters).';
+    END IF;
+
+    UPDATE review
+    SET
+        rating       = p_rating,
+        review_text  = p_review_text,
+        last_updated = NOW()
+    WHERE id = p_review_id AND member_id = p_member_id
     RETURNING id INTO v_review_id;
 
     RETURN v_review_id;
