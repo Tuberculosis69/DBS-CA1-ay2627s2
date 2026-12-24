@@ -196,3 +196,62 @@ BEGIN
     RETURN v_review_id;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION delete_review(
+    p_review_id   INTEGER,
+    p_member_id   INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_review_id INTEGER;
+BEGIN
+    -- 1. Review must exist
+    IF NOT EXISTS (SELECT 1 FROM review WHERE id = p_review_id) THEN
+        RAISE EXCEPTION 'Review does not exist.';
+    END IF;
+
+    -- 2. Belongs to member
+    IF NOT EXISTS (SELECT 1 FROM review WHERE id = p_review_id AND member_id = p_member_id) THEN
+        RAISE EXCEPTION 'Review does not belong to the member.';
+    END IF;
+
+    DELETE FROM review
+    WHERE id = p_review_id AND member_id = p_member_id
+    RETURNING id INTO v_review_id;
+
+    RETURN v_review_id;
+END;
+$$;
+
+DROP FUNCTION IF EXISTS get_reviews(INTEGER, INTEGER);
+
+CREATE OR REPLACE FUNCTION get_reviews(
+    p_member_id   INTEGER,
+    p_review_id   INTEGER DEFAULT NULL
+)
+RETURNS TABLE (
+    review_id     INTEGER,
+    product_name  VARCHAR,
+    rating        INTEGER,
+    review_text   VARCHAR,
+    last_updated  TIMESTAMP
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+
+    IF NOT EXISTS (SELECT 1 FROM member WHERE id = p_member_id) THEN
+        RAISE EXCEPTION 'Member does not exist.';
+    END IF;
+
+    RETURN QUERY
+    SELECT r.id, p.name, r.rating, r.review_text, r.last_updated
+    FROM review r
+    INNER JOIN product p ON p.id = r.product_id
+    WHERE r.member_id = p_member_id
+        AND (p_review_id IS NULL OR r.id = p_review_id)
+    ORDER BY r.last_updated DESC;
+END;
+$$;
