@@ -16,6 +16,24 @@ DROP TABLE IF EXISTS public.comment CASCADE;
 DROP TABLE IF EXISTS public.review CASCADE;
 
 -- ============================================
+-- DROP EXISTING FUNCTIONS
+-- ============================================
+
+-- Reviews
+DROP FUNCTION IF EXISTS create_review(INTEGER, INTEGER, INTEGER, VARCHAR);
+DROP FUNCTION IF EXISTS update_review(INTEGER, INTEGER, INTEGER, VARCHAR);
+DROP FUNCTION IF EXISTS delete_review(INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS get_reviews(INTEGER);
+DROP FUNCTION IF EXISTS get_reviews(INTEGER, INTEGER);
+
+-- Comments
+DROP FUNCTION IF EXISTS create_comment(INTEGER, INTEGER, INTEGER, VARCHAR);
+DROP FUNCTION IF EXISTS delete_comment(INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS delete_comment(INTEGER, INTEGER, INTEGER);
+DROP FUNCTION IF EXISTS get_comments(INTEGER);
+DROP FUNCTION IF EXISTS get_comments(INTEGER, INTEGER);
+
+-- ============================================
 -- CREATE TABLES (Pre-existing schema)
 -- ============================================
 
@@ -85,14 +103,17 @@ CREATE TABLE comment (
     member_id           INTEGER NOT NULL REFERENCES member(id),
     parent_comment_id   INTEGER REFERENCES comment(id) ON DELETE CASCADE,
     comment_text        VARCHAR(1000) NOT NULL,
+    is_deleted          BOOLEAN NOT NULL DEFAULT FALSE, -- soft delete param
     created_at          TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
--- ============================================
--- Stored Procedures
--- ============================================
+-- ========================================================================================
+--                                     Stored Procedures
+-- ========================================================================================
 
+-- ============================================
 -- REVIEWS
+-- ============================================
 CREATE OR REPLACE FUNCTION create_review(
     p_member_id   INTEGER,
     p_product_id  INTEGER,
@@ -225,8 +246,6 @@ BEGIN
 END;
 $$;
 
-DROP FUNCTION IF EXISTS get_reviews(INTEGER, INTEGER);
-
 CREATE OR REPLACE FUNCTION get_reviews(
     p_member_id   INTEGER,
     p_review_id   INTEGER DEFAULT NULL
@@ -242,6 +261,7 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
 
+    -- 1. Check if member exists
     IF NOT EXISTS (SELECT 1 FROM member WHERE id = p_member_id) THEN
         RAISE EXCEPTION 'Member does not exist.';
     END IF;
@@ -255,3 +275,152 @@ BEGIN
     ORDER BY r.last_updated DESC;
 END;
 $$;
+
+-- COMMENTS
+CREATE OR REPLACE FUNCTION create_comment(
+    p_review_id             INTEGER,
+    p_member_id             INTEGER,
+    p_parent_comment_id     INTEGER,
+    p_comment_text          VARCHAR
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_comment_id INTEGER;
+BEGIN
+    -- 1. Member must exist
+    IF NOT EXISTS (SELECT 1 FROM member WHERE id = p_member_id) THEN
+        RAISE EXCEPTION 'Member does not exist.';
+    END IF;
+
+    -- 2. Review must exist
+    IF NOT EXISTS (SELECT 1 FROM review WHERE id = p_review_id) THEN
+        RAISE EXCEPTION 'Review does not exist.';
+    END IF;
+
+    -- 3. Review text is NOT NULL
+    IF p_comment_text IS NULL THEN
+        RAISE EXCEPTION 'Comment cannot be NULL.';
+    END IF;
+
+    -- 4. Review text length check
+    IF p_comment_text IS NOT NULL AND LENGTH(p_comment_text) > 1000 THEN
+        RAISE EXCEPTION 'Comment length is too long (Up to 1000 characters).';
+    END IF;
+
+    -- 5. Reject blank comments (only spaces and such)
+    IF TRIM(p_comment_text) = '' THEN
+        RAISE EXCEPTION 'Comment cannot be blank.';
+    END IF;
+    
+    -- 6. Check if commentor is commenting on their own review
+    IF p_parent_comment_id IS NULL AND EXISTS (
+            SELECT 1 FROM review
+            WHERE id = p_review_id AND member_id = p_member_id
+        ) THEN
+        RAISE EXCEPTION 'You cannot start a comment on your own review.';
+    END IF;
+
+    -- 7. Check if the parent comment exists
+    IF p_parent_comment_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM comment
+            WHERE id = p_parent_comment_id AND review_id = p_review_id
+        ) THEN
+        RAISE EXCEPTION 'Parent comment does not exist in this review.';
+    END IF;
+
+    INSERT INTO comment (review_id, member_id, parent_comment_id, comment_text, created_at)
+    VALUES (p_review_id, p_member_id, p_parent_comment_id, p_comment_text, NOW())
+    RETURNING id INTO v_comment_id;
+
+    RETURN v_comment_id;
+END;
+$$;
+
+-- delete_comment
+-- TODO DESIGN DECISION:
+-- Will set comment to 'comment deleted by user' and keep its children, instead of wiping it from the database
+CREATE OR REPLACE FUNCTION delete_comment(
+    p_comment_id   INTEGER,
+    p_member_id    INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    -- 1. Comment must exist
+    IF NOT EXISTS (SELECT 1 FROM comment WHERE id = p_comment_id) THEN
+        RAISE EXCEPTION 'Comment does not exist.';
+    END IF;
+
+    -- 2. Comment must belong to the member
+    IF NOT EXISTS (SELECT 1 FROM comment WHERE id = p_comment_id AND member_id = p_member_id) THEN
+        RAISE EXCEPTION 'This comment does not belong to you.';
+    END IF;
+
+    -- 3. Comment must not already be deleted
+    IF EXISTS (SELECT 1 FROM comment WHERE id = p_comment_id AND is_deleted) THEN
+        RAISE EXCEPTION 'Comment has already been deleted.';
+    END IF;
+
+    -- Soft delete so that replies are kept
+    UPDATE comment
+    SET comment_text = 'comment deleted by user',
+        is_deleted = TRUE
+    WHERE id = p_comment_id;
+
+    RETURN p_comment_id;
+END;
+$$;
+
+-- get_comments
+CREATE OR REPLACE FUNCTION get_comments(
+    p_review_id   INTEGER
+)
+RETURNS TABLE (
+    comment_id          INTEGER,
+    member_id           INTEGER,
+    username            VARCHAR,
+    comment_text        VARCHAR,
+    parent_comment_id   INTEGER,
+    depth_val           INTEGER,
+    is_deleted          BOOLEAN
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    -- 1. Review must exist
+    IF NOT EXISTS (SELECT 1 FROM review r WHERE r.id = p_review_id) THEN
+        RAISE EXCEPTION 'Review does not exist.';
+    END IF;
+
+    RETURN QUERY
+    WITH RECURSIVE thread AS (
+        -- Top-level comments
+        SELECT c.id, c.member_id, c.comment_text, c.parent_comment_id,
+               1 AS depth_val, c.is_deleted,
+               ARRAY[c.id] AS path
+        FROM comment c
+        WHERE c.review_id = p_review_id
+          AND c.parent_comment_id IS NULL
+
+        UNION ALL
+
+        -- Replies, one level deeper each time
+        SELECT c.id, c.member_id, c.comment_text, c.parent_comment_id,
+               t.depth_val + 1, c.is_deleted,
+               t.path || c.id
+        FROM comment c
+        INNER JOIN thread t ON c.parent_comment_id = t.id
+    )
+    SELECT t.id, t.member_id, m.username, t.comment_text,
+           t.parent_comment_id, t.depth_val, t.is_deleted
+    FROM thread t
+    INNER JOIN member m ON m.id = t.member_id
+    ORDER BY t.path;
+END;
+$$;
+
+-- ORDER SUMMARY
+-- get_sale_order_summary
